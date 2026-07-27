@@ -45,6 +45,8 @@ wandb_log = False # disabled by default
 wandb_entity = '' # W&B team/account; empty uses the logged-in default
 wandb_project = 'owt'
 wandb_run_name = 'gpt2' # 'run' + str(time.time())
+wandb_run_id = '' # set to resume logging to an existing W&B run
+wandb_resume = 'allow' # 'allow', 'must', or 'never'
 # data
 dataset = 'openwebtext'
 gradient_accumulation_steps = 5 * 8 # used to simulate larger batch sizes
@@ -56,6 +58,8 @@ n_head = 12
 n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
+qk_norm = False # parameter-free per-head RMSNorm on queries and keys
+qk_norm_eps = 1e-6
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -74,10 +78,12 @@ adam_lr_head = None
 adam_lr_embed = None
 adam_lr_scalar = None
 # learning rate decay settings
-decay_lr = True # whether to decay the learning rate
+decay_lr = True # whether to schedule the learning rate
+lr_schedule = 'cosine' # 'cosine' or warmup-stable-decay ('wsd')
 warmup_iters = 2000 # how many steps to warm up for
-lr_decay_iters = 600000 # should be ~= max_iters per Chinchilla
-min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchilla
+lr_decay_iters = 600000 # final scheduler step, usually equal to max_iters
+min_lr = 6e-5 # final learning rate
+wsd_decay_iters = 120000 # number of final steps used by WSD linear decay
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
@@ -157,8 +163,11 @@ if os.path.exists(meta_path):
     print(f"found vocab_size = {meta_vocab_size} (inside {meta_path})")
 
 # model init
-model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
-                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+model_args = dict(
+    n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
+    bias=bias, vocab_size=None, dropout=dropout,
+    qk_norm=qk_norm, qk_norm_eps=qk_norm_eps,
+) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -178,6 +187,9 @@ elif init_from == 'resume':
     # the rest of the attributes (e.g. dropout) can stay as desired from command line
     for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
         model_args[k] = checkpoint_model_args[k]
+    # Old checkpoints predate QK-Norm and must resume with their original behavior.
+    model_args['qk_norm'] = checkpoint_model_args.get('qk_norm', False)
+    model_args['qk_norm_eps'] = checkpoint_model_args.get('qk_norm_eps', 1e-6)
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
@@ -250,19 +262,32 @@ def estimate_loss():
     model.train()
     return out
 
-# learning rate decay scheduler (cosine with warmup)
+# learning rate scheduler
 def get_lr(it):
-    # 1) linear warmup for warmup_iters steps
-    if it < warmup_iters:
-        return learning_rate * (it + 1) / (warmup_iters + 1)
-    # 2) if it > lr_decay_iters, return min learning rate
-    if it > lr_decay_iters:
-        return min_lr
-    # 3) in between, use cosine decay down to min learning rate
-    decay_ratio = (it - warmup_iters) / (lr_decay_iters - warmup_iters)
-    assert 0 <= decay_ratio <= 1
-    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff ranges 0..1
-    return min_lr + coeff * (learning_rate - min_lr)
+    if lr_schedule == 'cosine':
+        if it < warmup_iters:
+            return learning_rate * (it + 1) / (warmup_iters + 1)
+        if it > lr_decay_iters:
+            return min_lr
+        decay_ratio = (it - warmup_iters) / (lr_decay_iters - warmup_iters)
+        assert 0 <= decay_ratio <= 1
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return min_lr + coeff * (learning_rate - min_lr)
+
+    if lr_schedule == 'wsd':
+        assert 0 <= warmup_iters <= lr_decay_iters - wsd_decay_iters
+        assert 0 < wsd_decay_iters <= lr_decay_iters
+        if it < warmup_iters:
+            return learning_rate * (it + 1) / (warmup_iters + 1)
+        decay_start = lr_decay_iters - wsd_decay_iters
+        if it < decay_start:
+            return learning_rate
+        if it > lr_decay_iters:
+            return min_lr
+        decay_ratio = (it - decay_start) / wsd_decay_iters
+        return learning_rate + decay_ratio * (min_lr - learning_rate)
+
+    raise ValueError(f"Unknown lr_schedule: {lr_schedule!r}")
 
 # logging
 if wandb_log and master_process:
@@ -271,6 +296,8 @@ if wandb_log and master_process:
         entity=wandb_entity or None,
         project=wandb_project,
         name=wandb_run_name,
+        id=wandb_run_id or None,
+        resume=wandb_resume if wandb_run_id else None,
         config=config,
     )
 
@@ -285,7 +312,7 @@ while True:
     # determine and set the learning rate for this iteration
     lr = get_lr(iter_num) if decay_lr else learning_rate
     if use_muon:
-        # All optimizer groups share the same warmup/cosine multiplier while
+        # All optimizer groups share the selected schedule multiplier while
         # retaining their independently tuned base learning rates.
         lr_mult = lr / learning_rate if decay_lr else 1.0
         momentum_frac = min(
