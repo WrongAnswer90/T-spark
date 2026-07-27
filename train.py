@@ -42,6 +42,7 @@ save_interval = 500 # save a checkpoint every N iterations (only when always_sav
 init_from = 'scratch' # 'scratch' or 'resume' or 'gpt2*'
 # wandb logging
 wandb_log = False # disabled by default
+wandb_entity = '' # W&B team/account; empty uses the logged-in default
 wandb_project = 'owt'
 wandb_run_name = 'gpt2' # 'run' + str(time.time())
 # data
@@ -55,6 +56,12 @@ n_head = 12
 n_embd = 768
 dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
+# sparse mixture of experts; moe_num_experts=0 preserves the dense GPT
+moe_num_experts = 0
+moe_top_k = 2
+moe_every_n_layers = 1
+moe_aux_loss_coef = 0.01
+moe_stats_interval = 200 # W&B cumulative expert activation chart interval
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -62,6 +69,16 @@ weight_decay = 1e-1
 beta1 = 0.9
 beta2 = 0.95
 grad_clip = 1.0 # clip gradients at this value, or disable if == 0.0
+# Muon optimizer (set use_muon=True to enable)
+use_muon = False
+muon_lr = 0.02
+muon_momentum = 0.95
+muon_weight_decay = 0.0
+muon_momentum_start = 0.85
+muon_momentum_warmup_iters = 300
+adam_lr_head = 6e-4
+adam_lr_embed = 6e-4
+adam_lr_scalar = 6e-4
 # learning rate decay settings
 decay_lr = True # whether to decay the learning rate
 warmup_iters = 2000 # how many steps to warm up for
@@ -70,6 +87,7 @@ min_lr = 6e-5 # minimum learning rate, should be ~= learning_rate/10 per Chinchi
 # DDP settings
 backend = 'nccl' # 'nccl', 'gloo', etc.
 # system
+seed = 1337
 device = 'cuda' # examples: 'cpu', 'cuda', 'cuda:0', 'cuda:1' etc., or try 'mps' on macbooks
 dtype = 'bfloat16' if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else 'float16' # 'float32', 'bfloat16', or 'float16', the latter will auto implement a GradScaler
 compile = True # use PyTorch 2.0 to compile the model to be faster
@@ -104,7 +122,7 @@ print(f"tokens per iteration will be: {tokens_per_iter:,}")
 
 if master_process:
     os.makedirs(out_dir, exist_ok=True)
-torch.manual_seed(1337 + seed_offset)
+torch.manual_seed(seed + seed_offset)
 torch.backends.cuda.matmul.allow_tf32 = True # allow tf32 on matmul
 torch.backends.cudnn.allow_tf32 = True # allow tf32 on cudnn
 device_type = 'cuda' if 'cuda' in device else 'cpu' # for later use in torch.autocast
@@ -145,8 +163,13 @@ if os.path.exists(meta_path):
     print(f"found vocab_size = {meta_vocab_size} (inside {meta_path})")
 
 # model init
-model_args = dict(n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
-                  bias=bias, vocab_size=None, dropout=dropout) # start with model_args from command line
+model_args = dict(
+    n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
+    bias=bias, vocab_size=None, dropout=dropout,
+    moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+    moe_every_n_layers=moe_every_n_layers,
+    moe_aux_loss_coef=moe_aux_loss_coef,
+) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
     print("Initializing a new model from scratch")
@@ -166,6 +189,15 @@ elif init_from == 'resume':
     # the rest of the attributes (e.g. dropout) can stay as desired from command line
     for k in ['n_layer', 'n_head', 'n_embd', 'block_size', 'bias', 'vocab_size']:
         model_args[k] = checkpoint_model_args[k]
+    # Old checkpoints predate MoE and must resume as dense models.
+    moe_defaults = {
+        'moe_num_experts': 0,
+        'moe_top_k': 2,
+        'moe_every_n_layers': 1,
+        'moe_aux_loss_coef': 0.01,
+    }
+    for k, default in moe_defaults.items():
+        model_args[k] = checkpoint_model_args.get(k, default)
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
@@ -197,9 +229,15 @@ model.to(device)
 scaler = torch.cuda.amp.GradScaler(enabled=(dtype == 'float16'))
 
 # optimizer
-optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type)
+optimizer = model.configure_optimizers(weight_decay, learning_rate, (beta1, beta2), device_type,
+                                        use_muon=use_muon, muon_lr=muon_lr, muon_momentum=muon_momentum,
+                                        muon_weight_decay=muon_weight_decay,
+                                        adam_lr_head=adam_lr_head, adam_lr_embed=adam_lr_embed,
+                                        adam_lr_scalar=adam_lr_scalar)
 if init_from == 'resume':
     optimizer.load_state_dict(checkpoint['optimizer'])
+    if use_muon and 'optimizer_group_base_lrs' in checkpoint:
+        optimizer.group_base_lrs = checkpoint['optimizer_group_base_lrs']
 checkpoint = None # free up memory
 
 # compile the model
@@ -218,13 +256,16 @@ def estimate_loss():
     out = {}
     model.eval()
     for split in ['train', 'val']:
-        losses = torch.zeros(eval_iters)
+        lm_losses = torch.zeros(eval_iters)
+        moe_aux_losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(split)
             with ctx:
-                logits, loss = model(X, Y)
-            losses[k] = loss.item()
-        out[split] = losses.mean()
+                _, lm_loss, moe_aux_loss = model(X, Y, return_moe_loss=True)
+            lm_losses[k] = lm_loss.item()
+            moe_aux_losses[k] = moe_aux_loss.item()
+        out[split] = lm_losses.mean()
+        out[f'{split}_moe_aux'] = moe_aux_losses.mean()
     model.train()
     return out
 
@@ -245,7 +286,12 @@ def get_lr(it):
 # logging
 if wandb_log and master_process:
     import wandb
-    wandb.init(project=wandb_project, name=wandb_run_name, config=config)
+    wandb.init(
+        entity=wandb_entity or None,
+        project=wandb_project,
+        name=wandb_run_name,
+        config=config,
+    )
 
 # training loop
 X, Y = get_batch('train') # fetch the very first batch
@@ -253,30 +299,65 @@ t0 = time.time()
 local_iter_num = 0 # number of iterations in the lifetime of this process
 raw_model = model.module if ddp else model # unwrap DDP container if needed
 running_mfu = -1.0
+
 while True:
 
     # determine and set the learning rate for this iteration
     lr = get_lr(iter_num) if decay_lr else learning_rate
-    for param_group in optimizer.param_groups:
-        param_group['lr'] = lr
+    if use_muon:
+        # Apply the common schedule multiplier without collapsing group-specific LRs.
+        lr_mult = lr / learning_rate if decay_lr else 1.0
+        momentum_frac = min(iter_num / max(1, muon_momentum_warmup_iters), 1.0)
+        current_muon_momentum = (
+            muon_momentum_start
+            + momentum_frac * (muon_momentum - muon_momentum_start)
+        )
+        for param_group, base_lr in zip(optimizer.param_groups, optimizer.group_base_lrs):
+            param_group['lr'] = base_lr * lr_mult
+            if param_group['use_muon']:
+                param_group['momentum'] = current_muon_momentum
+    else:
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = lr
 
     # evaluate the loss on train/val sets
     if (eval_only or iter_num % eval_interval == 0) and master_process:
         losses = estimate_loss()
-        print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        loss_message = (
+            f"step {iter_num}: train loss {losses['train']:.4f}, "
+            f"val loss {losses['val']:.4f}"
+        )
+        if moe_num_experts > 0:
+            loss_message += (
+                f", train moe aux {losses['train_moe_aux']:.4f}, "
+                f"val moe aux {losses['val_moe_aux']:.4f}"
+            )
+        print(loss_message)
         if losses['val'] < best_val_loss:
             best_val_loss = losses['val']
         if wandb_log:
             model.eval()
             X_stats, Y_stats = get_batch('val')
             with torch.no_grad(), ctx:
-                _, _, head_stats = model(X_stats, Y_stats, collect_head_stats=True)
+                _, _, _, head_stats = model(
+                    X_stats, Y_stats, collect_head_stats=True,
+                    return_moe_loss=True,
+                )
             model.train()
             wandb_metrics = {
                 "val/loss": losses['val'],
+                "val/moe_aux_loss": losses['val_moe_aux'],
                 "lr": lr,
                 "mfu": running_mfu*100, # convert to percentage
             }
+            if use_muon:
+                wandb_metrics.update({
+                    "lr/head_shared": optimizer.param_groups[0]['lr'],
+                    "lr/position_embed": optimizer.param_groups[1]['lr'],
+                    "lr/scalar": optimizer.param_groups[2]['lr'],
+                    "lr/muon": optimizer.param_groups[3]['lr'],
+                    "muon/momentum": current_muon_momentum,
+                })
             layer_stats = head_stats.mean(dim=1)
             for layer_idx in range(layer_stats.size(0)):
                 prefix = f"Charts/hidden_states/layer_{layer_idx}"
@@ -294,15 +375,19 @@ while True:
             'iter_num': iter_num,
             'best_val_loss': best_val_loss,
             'config': config,
+            'optimizer_group_base_lrs': (
+                optimizer.group_base_lrs if use_muon else None
+            ),
         }
         print(f"saving checkpoint to {out_dir}")
         torch.save(checkpoint, os.path.join(out_dir, 'ckpt.pt'))
-    if eval_only:
+    if eval_only or iter_num >= max_iters:
         break
 
     # forward backward update, with optional gradient accumulation to simulate larger batch size
     # and using the GradScaler if data type is float16
-    loss_accum = torch.zeros((), device=device) if master_process else None
+    lm_loss_accum = torch.zeros((), device=device) if master_process else None
+    moe_aux_loss_accum = torch.zeros((), device=device) if master_process else None
     for micro_step in range(gradient_accumulation_steps):
         if ddp:
             # in DDP training we only need to sync gradients at the last micro step.
@@ -311,10 +396,12 @@ while True:
             # looking at the source of that context manager, it just toggles this variable
             model.require_backward_grad_sync = (micro_step == gradient_accumulation_steps - 1)
         with ctx:
-            logits, loss = model(X, Y)
-            loss = loss / gradient_accumulation_steps # scale the loss to account for gradient accumulation
+            logits, lm_loss, moe_aux_loss = model(X, Y, return_moe_loss=True)
+            total_loss = lm_loss + moe_aux_loss_coef * moe_aux_loss
+            loss = total_loss / gradient_accumulation_steps
         if master_process:
-            loss_accum += loss.detach()
+            lm_loss_accum += lm_loss.detach() / gradient_accumulation_steps
+            moe_aux_loss_accum += moe_aux_loss.detach() / gradient_accumulation_steps
         # immediately async prefetch next batch while model is doing the forward pass on the GPU
         X, Y = get_batch('train')
         # backward pass, with gradient scaling if training in fp16
@@ -334,25 +421,58 @@ while True:
     t1 = time.time()
     dt = t1 - t0
     t0 = t1
-    # Convert the average accumulated loss to a CPU value for logging.
-    lossf = loss_accum.item() if master_process else None
+    # Convert the average accumulated losses to CPU values for logging.
+    lm_lossf = lm_loss_accum.item() if master_process else None
+    moe_aux_lossf = moe_aux_loss_accum.item() if master_process else None
+    total_lossf = (
+        lm_lossf + moe_aux_loss_coef * moe_aux_lossf
+        if master_process else None
+    )
     if iter_num % log_interval == 0 and master_process:
         if local_iter_num >= 5: # let the training loop settle a bit
             mfu = raw_model.estimate_mfu(batch_size * gradient_accumulation_steps, dt)
             running_mfu = mfu if running_mfu == -1.0 else 0.9*running_mfu + 0.1*mfu
-        print(f"iter {iter_num}: loss {lossf:.4f}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
+        loss_details = f"loss {lm_lossf:.4f}"
+        if moe_num_experts > 0:
+            loss_details += f", moe aux {moe_aux_lossf:.4f}, total {total_lossf:.4f}"
+        print(f"iter {iter_num}: {loss_details}, time {dt*1000:.2f}ms, mfu {running_mfu*100:.2f}%")
     if wandb_log and master_process:
-        wandb.log({
-            "train/lm_loss": lossf,
+        train_metrics = {
+            "train/lm_loss": lm_lossf,
+            "train/moe_aux_loss": moe_aux_lossf,
+            "train/total_loss": total_lossf,
             "train/grad_norm": grad_norm.item(),
             "lr": lr,
-        }, step=iter_num)
+        }
+        if use_muon:
+            train_metrics.update({
+                "lr/head_shared": optimizer.param_groups[0]['lr'],
+                "lr/position_embed": optimizer.param_groups[1]['lr'],
+                "lr/scalar": optimizer.param_groups[2]['lr'],
+                "lr/muon": optimizer.param_groups[3]['lr'],
+                "muon/momentum": current_muon_momentum,
+            })
+        if (
+            moe_num_experts > 0
+            and iter_num % max(1, moe_stats_interval) == 0
+        ):
+            for layer_idx, counts in raw_model.get_moe_route_counts().items():
+                count_table = wandb.Table(
+                    columns=['expert', 'activation_count'],
+                    data=[
+                        [expert_idx, int(count)]
+                        for expert_idx, count in enumerate(counts.tolist())
+                    ],
+                )
+                train_metrics[
+                    f"moe/expert_activations/layer_{layer_idx + 1:02d}"
+                ] = wandb.plot.line(
+                    count_table, 'expert', 'activation_count',
+                    title=f"Layer {layer_idx + 1} cumulative expert activations",
+                )
+        wandb.log(train_metrics, step=iter_num)
     iter_num += 1
     local_iter_num += 1
-
-    # termination conditions
-    if iter_num > max_iters:
-        break
 
 if ddp:
     destroy_process_group()

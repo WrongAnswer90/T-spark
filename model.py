@@ -102,14 +102,156 @@ class MLP(nn.Module):
         x = self.dropout(x)
         return x
 
-class Block(nn.Module):
+class SparseMoE(nn.Module):
+    """Token-choice top-k MoE with sorted, grouped expert GEMMs on CUDA."""
 
     def __init__(self, config):
+        super().__init__()
+        assert config.moe_num_experts >= 2
+        assert 1 <= config.moe_top_k <= config.moe_num_experts
+        self.num_experts = config.moe_num_experts
+        self.top_k = config.moe_top_k
+        self.router = nn.Linear(config.n_embd, self.num_experts, bias=False)
+        # Batched expert parameters: each active expert has exactly the same
+        # 4*n_embd hidden width as the original dense GPT MLP.
+        hidden_dim = 4 * config.n_embd
+        self.c_fc_weight = nn.Parameter(torch.empty(
+            self.num_experts, hidden_dim, config.n_embd
+        ))
+        self.c_proj_weight = nn.Parameter(torch.empty(
+            self.num_experts, config.n_embd, hidden_dim
+        ))
+        if config.bias:
+            self.c_fc_bias = nn.Parameter(torch.zeros(self.num_experts, hidden_dim))
+            self.c_proj_bias = nn.Parameter(torch.zeros(self.num_experts, config.n_embd))
+        else:
+            self.register_parameter('c_fc_bias', None)
+            self.register_parameter('c_proj_bias', None)
+        self.dropout = nn.Dropout(config.dropout)
+        nn.init.normal_(self.c_fc_weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.c_proj_weight, mean=0.0, std=0.02)
+        self.register_buffer(
+            '_route_counts', torch.zeros(self.num_experts, dtype=torch.long),
+            persistent=False,
+        )
+
+    def _grouped_expert_forward(self, sorted_x, offsets, sorted_expert_indices):
+        if torch.is_autocast_enabled('cuda'):
+            compute_dtype = torch.get_autocast_dtype('cuda')
+            sorted_x = sorted_x.to(compute_dtype)
+            fc_weights = self.c_fc_weight.transpose(-1, -2).to(compute_dtype)
+            proj_weights = self.c_proj_weight.transpose(-1, -2).to(compute_dtype)
+        else:
+            fc_weights = self.c_fc_weight.transpose(-1, -2)
+            proj_weights = self.c_proj_weight.transpose(-1, -2)
+        hidden = torch._grouped_mm(sorted_x, fc_weights, offsets)
+        if self.c_fc_bias is not None:
+            hidden = hidden + self.c_fc_bias[sorted_expert_indices].to(hidden.dtype)
+        hidden = F.gelu(hidden)
+        output = torch._grouped_mm(hidden, proj_weights, offsets)
+        if self.c_proj_bias is not None:
+            output = output + self.c_proj_bias[sorted_expert_indices].to(output.dtype)
+        return self.dropout(output)
+
+    def _fallback_expert_forward(self, flat_x, topk_indices, topk_probs):
+        flat_output = torch.zeros_like(flat_x)
+        for expert_idx in range(self.num_experts):
+            token_indices, route_slots = torch.where(topk_indices == expert_idx)
+            if token_indices.numel() == 0:
+                continue
+            hidden = F.linear(
+                flat_x[token_indices], self.c_fc_weight[expert_idx],
+                None if self.c_fc_bias is None else self.c_fc_bias[expert_idx],
+            )
+            expert_output = F.linear(
+                F.gelu(hidden), self.c_proj_weight[expert_idx],
+                None if self.c_proj_bias is None else self.c_proj_bias[expert_idx],
+            )
+            route_weights = topk_probs[token_indices, route_slots].to(expert_output.dtype)
+            flat_output.index_add_(
+                0, token_indices,
+                (self.dropout(expert_output) * route_weights.unsqueeze(-1)).to(
+                    flat_output.dtype
+                ),
+            )
+        return flat_output
+
+    def forward(self, x):
+        input_shape = x.shape
+        flat_x = x.reshape(-1, input_shape[-1])
+
+        # Router math stays in fp32 for stable probabilities under autocast.
+        router_logits = self.router(flat_x).float()
+        router_probs = F.softmax(router_logits, dim=-1)
+        topk_probs, topk_indices = torch.topk(router_probs, self.top_k, dim=-1)
+        topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+        flat_expert_indices = topk_indices.reshape(-1)
+        if self.training:
+            with torch.no_grad():
+                route_counts = torch.zeros_like(self._route_counts)
+                route_counts.scatter_add_(
+                    0, flat_expert_indices,
+                    torch.ones_like(flat_expert_indices, dtype=route_counts.dtype),
+                )
+                self._route_counts.add_(route_counts)
+
+        if flat_x.is_cuda and hasattr(torch, '_grouped_mm'):
+            token_indices = torch.arange(
+                flat_x.size(0), device=flat_x.device
+            ).repeat_interleave(self.top_k)
+            sort_order = torch.argsort(flat_expert_indices, stable=True)
+            sorted_expert_indices = flat_expert_indices[sort_order]
+            sorted_token_indices = token_indices[sort_order]
+            sorted_x = flat_x[sorted_token_indices]
+            counts = torch.zeros(
+                self.num_experts, device=flat_x.device, dtype=torch.int32
+            )
+            counts.scatter_add_(
+                0, sorted_expert_indices,
+                torch.ones_like(sorted_expert_indices, dtype=torch.int32),
+            )
+            offsets = counts.cumsum(0, dtype=torch.int32)
+            sorted_output = self._grouped_expert_forward(
+                sorted_x, offsets, sorted_expert_indices
+            )
+            sorted_weights = topk_probs.reshape(-1)[sort_order].to(sorted_output.dtype)
+            sorted_output = sorted_output * sorted_weights.unsqueeze(-1)
+            flat_output = torch.zeros_like(flat_x)
+            if self.top_k == 1:
+                flat_output.index_copy_(
+                    0, sorted_token_indices, sorted_output.to(flat_output.dtype)
+                )
+            else:
+                flat_output.index_add_(
+                    0, sorted_token_indices, sorted_output.to(flat_output.dtype)
+                )
+        else:
+            flat_output = self._fallback_expert_forward(
+                flat_x, topk_indices, topk_probs
+            )
+
+        # Switch-style load balancing: the uniform optimum has aux_loss == 1.
+        importance = router_probs.mean(dim=0)
+        load = F.one_hot(topk_indices, self.num_experts).float().mean(dim=(0, 1))
+        aux_loss = self.num_experts * torch.sum(importance * load)
+        return flat_output.view(input_shape), aux_loss
+
+    @torch.no_grad()
+    def get_route_counts(self):
+        return self._route_counts.clone()
+
+class Block(nn.Module):
+
+    def __init__(self, config, layer_idx):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
+        use_moe = (
+            config.moe_num_experts > 0
+            and (layer_idx + 1) % config.moe_every_n_layers == 0
+        )
+        self.mlp = SparseMoE(config) if use_moe else MLP(config)
 
     def forward(self, x, collect_head_stats=False):
         if collect_head_stats:
@@ -117,10 +259,15 @@ class Block(nn.Module):
         else:
             attn_out = self.attn(self.ln_1(x))
         x = x + attn_out
-        x = x + self.mlp(self.ln_2(x))
+        if isinstance(self.mlp, SparseMoE):
+            mlp_out, moe_aux_loss = self.mlp(self.ln_2(x))
+        else:
+            mlp_out = self.mlp(self.ln_2(x))
+            moe_aux_loss = x.new_zeros((), dtype=torch.float32)
+        x = x + mlp_out
         if collect_head_stats:
-            return x, head_stats
-        return x
+            return x, moe_aux_loss, head_stats
+        return x, moe_aux_loss
 
 @dataclass
 class GPTConfig:
@@ -131,6 +278,10 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    moe_num_experts: int = 0 # 0 keeps the original dense MLP architecture
+    moe_top_k: int = 2
+    moe_every_n_layers: int = 1
+    moe_aux_loss_coef: float = 0.01
 
 class GPT(nn.Module):
 
@@ -138,13 +289,19 @@ class GPT(nn.Module):
         super().__init__()
         assert config.vocab_size is not None
         assert config.block_size is not None
+        assert config.moe_num_experts == 0 or config.moe_num_experts >= 2
+        assert config.moe_every_n_layers >= 1
+        if config.moe_num_experts > 0:
+            assert 1 <= config.moe_top_k <= config.moe_num_experts
         self.config = config
 
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
             wpe = nn.Embedding(config.block_size, config.n_embd),
             drop = nn.Dropout(config.dropout),
-            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            h = nn.ModuleList([
+                Block(config, layer_idx) for layer_idx in range(config.n_layer)
+            ]),
             ln_f = LayerNorm(config.n_embd, bias=config.bias),
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
@@ -158,7 +315,7 @@ class GPT(nn.Module):
         self.apply(self._init_weights)
         # apply special scaled init to the residual projections, per GPT-2 paper
         for pn, p in self.named_parameters():
-            if pn.endswith('c_proj.weight'):
+            if pn.endswith('c_proj.weight') or pn.endswith('c_proj_weight'):
                 torch.nn.init.normal_(p, mean=0.0, std=0.02/math.sqrt(2 * config.n_layer))
 
         # report number of parameters
@@ -184,7 +341,8 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None, collect_head_stats=False):
+    def forward(self, idx, targets=None, collect_head_stats=False,
+                return_moe_loss=False):
         device = idx.device
         b, t = idx.size()
         assert t <= self.config.block_size, f"Cannot forward sequence of length {t}, block size is only {self.config.block_size}"
@@ -195,13 +353,21 @@ class GPT(nn.Module):
         pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
         all_head_stats = []
+        moe_aux_losses = []
         for block in self.transformer.h:
             if collect_head_stats:
-                x, head_stats = block(x, collect_head_stats=True)
+                x, moe_aux_loss, head_stats = block(x, collect_head_stats=True)
                 all_head_stats.append(head_stats)
             else:
-                x = block(x)
+                x, moe_aux_loss = block(x)
+            if isinstance(block.mlp, SparseMoE):
+                moe_aux_losses.append(moe_aux_loss)
         x = self.transformer.ln_f(x)
+
+        if moe_aux_losses:
+            moe_aux_loss = torch.stack(moe_aux_losses).mean()
+        else:
+            moe_aux_loss = x.new_zeros((), dtype=torch.float32)
 
         if targets is not None:
             # if we are given some desired targets also calculate the loss
@@ -212,9 +378,19 @@ class GPT(nn.Module):
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
             loss = None
 
+        outputs = [logits, loss]
+        if return_moe_loss:
+            outputs.append(moe_aux_loss)
         if collect_head_stats:
-            return logits, loss, torch.stack(all_head_stats)
-        return logits, loss
+            outputs.append(torch.stack(all_head_stats))
+        return tuple(outputs)
+
+    def get_moe_route_counts(self):
+        return {
+            layer_idx: block.mlp.get_route_counts()
+            for layer_idx, block in enumerate(self.transformer.h)
+            if isinstance(block.mlp, SparseMoE)
+        }
 
     def crop_block_size(self, block_size):
         # model surgery to decrease the block size if necessary
@@ -284,29 +460,106 @@ class GPT(nn.Module):
 
         return model
 
-    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type):
-        # start with all of the candidate parameters
-        param_dict = {pn: p for pn, p in self.named_parameters()}
-        # filter out those that do not require grad
-        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
-        # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
-        # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
-        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
-        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
-        optim_groups = [
-            {'params': decay_params, 'weight_decay': weight_decay},
-            {'params': nodecay_params, 'weight_decay': 0.0}
+    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type,
+                              use_muon=False, muon_lr=None, muon_momentum=0.95,
+                              muon_weight_decay=0.0, adam_lr_head=None,
+                              adam_lr_embed=None, adam_lr_scalar=None):
+        if not use_muon:
+            # --- Original AdamW (backward compatible) ---
+            param_dict = {pn: p for pn, p in self.named_parameters()}
+            param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+            decay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() >= 2 and '.router.' not in n
+            ]
+            nodecay_params = [
+                p for n, p in param_dict.items()
+                if p.dim() < 2 or '.router.' in n
+            ]
+            optim_groups = [
+                {'params': decay_params, 'weight_decay': weight_decay},
+                {'params': nodecay_params, 'weight_decay': 0.0}
+            ]
+            num_decay_params = sum(p.numel() for p in decay_params)
+            num_nodecay_params = sum(p.numel() for p in nodecay_params)
+            print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+            print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+            fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+            use_fused = fused_available and device_type == 'cuda'
+            extra_args = dict(fused=True) if use_fused else dict()
+            optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
+            print(f"using fused AdamW: {use_fused}")
+            return optimizer
+
+        # --- Muon + Auxiliary AdamW ---
+        from muon import SingleDeviceMuonWithAuxAdam
+
+        # Muon and auxiliary AdamW use independent learning-rate scales.
+        if muon_lr is None:
+            muon_lr = 0.02
+        if adam_lr_head is None:
+            adam_lr_head = learning_rate
+        if adam_lr_embed is None:
+            adam_lr_embed = learning_rate
+        if adam_lr_scalar is None:
+            adam_lr_scalar = learning_rate
+
+        # Assign parameters by identity so tied wte/lm_head weights are not
+        # silently classified as embeddings by named_parameters() de-duplication.
+        wte = self.transformer['wte']
+        wpe = self.transformer['wpe']
+        assert isinstance(wte, nn.Embedding)
+        assert isinstance(wpe, nn.Embedding)
+        head_params = [self.lm_head.weight]
+        embed_params = [wpe.weight]
+        if wte.weight is not self.lm_head.weight:
+            embed_params.append(wte.weight)
+
+        router_params = [
+            parameter
+            for module in self.modules()
+            if isinstance(module, SparseMoE)
+            for parameter in module.router.parameters()
         ]
-        num_decay_params = sum(p.numel() for p in decay_params)
-        num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
-        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
-        # Create AdamW optimizer and use the fused version if it is available
-        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and device_type == 'cuda'
-        extra_args = dict(fused=True) if use_fused else dict()
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, **extra_args)
-        print(f"using fused AdamW: {use_fused}")
+        assigned_ids = {id(p) for p in head_params + embed_params + router_params}
+        hidden_matrix_params = []
+        scalar_params = list(router_params)
+        for _, p in self.named_parameters():
+            if not p.requires_grad or id(p) in assigned_ids:
+                continue
+            if p.ndim >= 2:
+                hidden_matrix_params.append(p)
+            else:
+                scalar_params.append(p)
+
+        grouped_params = head_params + embed_params + scalar_params + hidden_matrix_params
+        trainable_params = [p for p in self.parameters() if p.requires_grad]
+        assert len(grouped_params) == len(trainable_params)
+        assert len({id(p) for p in grouped_params}) == len(grouped_params)
+
+        param_groups = [
+            dict(params=head_params,   lr=adam_lr_head,   betas=betas, eps=1e-10,
+                 weight_decay=weight_decay, use_muon=False),
+            dict(params=embed_params,  lr=adam_lr_embed,  betas=betas, eps=1e-10,
+                 weight_decay=weight_decay, use_muon=False),
+            dict(params=scalar_params, lr=adam_lr_scalar, betas=betas, eps=1e-10,
+                 weight_decay=0.0, use_muon=False),
+            dict(params=hidden_matrix_params, lr=muon_lr, momentum=muon_momentum,
+                 weight_decay=muon_weight_decay, use_muon=True),
+        ]
+
+        optimizer = SingleDeviceMuonWithAuxAdam(param_groups)
+        # Store base LRs for proportional scheduling in train.py
+        setattr(optimizer, 'group_base_lrs', [g['lr'] for g in param_groups])
+
+        print(f"Muon params: {len(hidden_matrix_params)} tensors, "
+              f"{sum(p.numel() for p in hidden_matrix_params):,} parameters, lr={muon_lr}")
+        print(f"Head/shared params: {len(head_params)} tensors, "
+              f"{sum(p.numel() for p in head_params):,} parameters, lr={adam_lr_head}")
+        print(f"Position embed params: {len(embed_params)} tensors, "
+              f"{sum(p.numel() for p in embed_params):,} parameters, lr={adam_lr_embed}")
+        print(f"Scalar/router params: {len(scalar_params)} tensors, "
+              f"{sum(p.numel() for p in scalar_params):,} parameters, lr={adam_lr_scalar}")
 
         return optimizer
 
@@ -315,6 +568,19 @@ class GPT(nn.Module):
         # first estimate the number of flops we do per iteration.
         # see PaLM paper Appendix B as ref: https://arxiv.org/abs/2204.02311
         N = self.get_num_params()
+        # Only top-k experts are active per token; inactive expert parameters do
+        # not contribute matrix-multiply FLOPs even though they count as capacity.
+        for module in self.modules():
+            if isinstance(module, SparseMoE):
+                expert_params = (
+                    module.c_fc_weight.numel() + module.c_proj_weight.numel()
+                )
+                if module.c_fc_bias is not None:
+                    expert_params += module.c_fc_bias.numel()
+                if module.c_proj_bias is not None:
+                    expert_params += module.c_proj_bias.numel()
+                active_fraction = module.top_k / module.num_experts
+                N -= expert_params * (1.0 - active_fraction)
         cfg = self.config
         L, H, Q, T = cfg.n_layer, cfg.n_head, cfg.n_embd//cfg.n_head, cfg.block_size
         flops_per_token = 6*N + 12*L*H*Q*T

@@ -1,18 +1,49 @@
+# IDE and OS metadata
 .DS_Store
-.idea
+.idea/
 .ipynb_checkpoints/
-.vscode
+.vscode/
+
+# Python environments and caches
 __pycache__/
-*.bin
-*.pkl
-*.pt
-*.pyc
-input.txt
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
 env/
 venv/
-# Local training artifacts
-data/openwebtext/*.bin
+.venv/
+
+# Local datasets and generated tokenizer files
+*.bin
+*.pkl
+input.txt
+data/openwebtext/
+data/**/train.*
+data/**/val.*
+
+# Training outputs, checkpoints, logs, and experiment trackers
 out/
 out-*/
 wandb/
 *.pt
+*.pth
+*.ckpt
+*.log
+*.wandb
+
+# Generated analysis and local orchestration artifacts
+*.png
+!assets/*.png
+*.npy
+*.npz
+batch-size-sweep-controller.log
+plot_all_runs.py
+model copy.py
+
+# Archives and temporary/backup files
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.bak
+*.tmp
