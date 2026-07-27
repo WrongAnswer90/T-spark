@@ -2,10 +2,11 @@
 # launch as the following (e.g. in a screen session) and wait ~5 days:
 # $ torchrun --standalone --nproc_per_node=8 train.py config/train_gpt2.py
 
-out_dir = 'out-muon-fixed'
+out_dir = 'out-muon-qkv-fixed'
 wandb_log = True
-wandb_project = 'owt'
-wandb_run_name = 'gpt2-n12-muon-fixed'
+wandb_entity = 'chenxinyang2006-peking-university'
+wandb_project = 'tokenspark-wyc-bs'
+wandb_run_name = 'gpt2-n12-muon-qkv-fixed'
 
 # these make the total batch size be ~0.5M
 # 12 batch size * 1024 block size * 5 gradaccum * 8 GPUs = 491,520
