@@ -16,6 +16,7 @@ bias = False
 qk_norm = True
 qk_norm_eps = 1e-6
 mlp_type = 'swiglu'
+zero_init_residual = True
 
 # 48 * 1024 * 5 = 245,760 tokens per optimizer step
 batch_size = 48

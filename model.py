@@ -154,6 +154,7 @@ class GPTConfig:
     qk_norm: bool = False # parameter-free per-head RMSNorm on queries and keys
     qk_norm_eps: float = 1e-6
     mlp_type: str = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
+    zero_init_residual: bool = False # zero-init attention and MLP output projections
 
 class GPT(nn.Module):
 
@@ -179,10 +180,13 @@ class GPT(nn.Module):
 
         # init all weights
         self.apply(self._init_weights)
-        # apply special scaled init to the residual projections, per GPT-2 paper
+        # Initialize both residual branches at zero, or use GPT-2 scaled init.
         for pn, p in self.named_parameters():
             if pn.endswith('c_proj.weight'):
-                torch.nn.init.normal_(p, mean=0.0, std=0.02/math.sqrt(2 * config.n_layer))
+                if config.zero_init_residual:
+                    torch.nn.init.zeros_(p)
+                else:
+                    torch.nn.init.normal_(p, mean=0.0, std=0.02/math.sqrt(2 * config.n_layer))
 
         # report number of parameters
         print("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
