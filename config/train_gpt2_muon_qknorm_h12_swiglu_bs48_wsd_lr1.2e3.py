@@ -17,6 +17,7 @@ qk_norm = True
 qk_norm_eps = 1e-6
 mlp_type = 'swiglu'
 zero_init_residual = True
+logit_softcap = 30.0
 
 # 48 * 1024 * 5 = 245,760 tokens per optimizer step
 batch_size = 48
@@ -26,7 +27,7 @@ gradient_accumulation_steps = 5
 max_iters = 10000
 lr_decay_iters = 10000
 lr_schedule = 'wsd'
-warmup_iters = 200
+warmup_iters = 0
 wsd_decay_iters = 3000
 
 # evaluation and checkpointing

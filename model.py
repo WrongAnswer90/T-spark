@@ -155,6 +155,7 @@ class GPTConfig:
     qk_norm_eps: float = 1e-6
     mlp_type: str = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
     zero_init_residual: bool = False # zero-init attention and MLP output projections
+    logit_softcap: float = 0.0 # C for C*tanh(logits/C); disabled when <= 0
 
 class GPT(nn.Module):
 
@@ -233,10 +234,16 @@ class GPT(nn.Module):
         if targets is not None:
             # if we are given some desired targets also calculate the loss
             logits = self.lm_head(x)
+            if self.config.logit_softcap > 0:
+                cap = self.config.logit_softcap
+                logits = cap * torch.tanh(logits / cap)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
         else:
             # inference-time mini-optimization: only forward the lm_head on the very last position
             logits = self.lm_head(x[:, [-1], :]) # note: using list [-1] to preserve the time dim
+            if self.config.logit_softcap > 0:
+                cap = self.config.logit_softcap
+                logits = cap * torch.tanh(logits / cap)
             loss = None
 
         if collect_head_stats:
