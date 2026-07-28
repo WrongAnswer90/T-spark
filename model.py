@@ -97,14 +97,27 @@ class MLP(nn.Module):
 
     def __init__(self, config):
         super().__init__()
-        self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd, bias=config.bias)
-        self.gelu    = nn.GELU()
-        self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd, bias=config.bias)
+        self.mlp_type = config.mlp_type
+        if self.mlp_type == 'gelu':
+            hidden_dim = 4 * config.n_embd
+            self.c_fc = nn.Linear(config.n_embd, hidden_dim, bias=config.bias)
+        elif self.mlp_type == 'swiglu':
+            hidden_dim = 8 * config.n_embd // 3
+            assert 3 * hidden_dim == 8 * config.n_embd
+            self.c_fc = nn.Linear(config.n_embd, 2 * hidden_dim, bias=config.bias)
+            self.c_fc.weight.muon_split_count = 2
+        else:
+            raise ValueError(f"Unknown mlp_type: {self.mlp_type!r}")
+        self.c_proj = nn.Linear(hidden_dim, config.n_embd, bias=config.bias)
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(self, x):
         x = self.c_fc(x)
-        x = self.gelu(x)
+        if self.mlp_type == 'swiglu':
+            gate, value = x.chunk(2, dim=-1)
+            x = F.silu(gate) * value
+        else:
+            x = F.gelu(x)
         x = self.c_proj(x)
         x = self.dropout(x)
         return x
@@ -140,6 +153,7 @@ class GPTConfig:
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
     qk_norm: bool = False # parameter-free per-head RMSNorm on queries and keys
     qk_norm_eps: float = 1e-6
+    mlp_type: str = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
 
 class GPT(nn.Module):
 
@@ -349,14 +363,17 @@ class GPT(nn.Module):
         hidden_matrix_params = []
         scalar_params = []
         qkv_count = 0
+        swiglu_count = 0
         for name, parameter in self.named_parameters():
             if not parameter.requires_grad or id(parameter) in assigned_ids:
                 continue
             if parameter.ndim >= 2:
                 if name.endswith('attn.c_attn.weight'):
                     assert parameter.size(0) == 3 * parameter.size(1)
-                    parameter.muon_split_qkv = True
+                    parameter.muon_split_count = 3
                     qkv_count += 1
+                elif getattr(parameter, 'muon_split_count', 1) == 2:
+                    swiglu_count += 1
                 hidden_matrix_params.append(parameter)
             else:
                 scalar_params.append(parameter)
@@ -384,7 +401,8 @@ class GPT(nn.Module):
 
         print(f"Muon params: {len(hidden_matrix_params)} tensors, "
               f"{sum(p.numel() for p in hidden_matrix_params):,} parameters, "
-              f"lr={muon_lr}, split QKV={qkv_count}")
+              f"lr={muon_lr}, split QKV={qkv_count}, "
+              f"split SwiGLU={swiglu_count}")
         print(f"Head/shared params: {len(head_params)} tensors, "
               f"{sum(p.numel() for p in head_params):,} parameters, lr={adam_lr_head}")
         print(f"Position embed params: {len(embed_params)} tensors, "

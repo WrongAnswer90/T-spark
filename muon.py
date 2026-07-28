@@ -28,16 +28,16 @@ def zeropower_via_newtonschulz5(gradient, steps=5, eps=1e-7):
 
 
 def muon_update(gradient, momentum_buffer, beta=0.95, ns_steps=5,
-                nesterov=True, split_qkv=False):
+                nesterov=True, split_count=1):
     """Build a Muon update using modern shape-aware scaling."""
     momentum_buffer.lerp_(gradient, 1 - beta)
     update = gradient.lerp(momentum_buffer, beta) if nesterov else momentum_buffer
 
     original_shape = update.shape
-    if split_qkv:
+    if split_count > 1:
         assert update.ndim == 2
-        assert update.size(0) == 3 * update.size(1)
-        update = update.view(3, update.size(1), update.size(1))
+        assert update.size(0) % split_count == 0
+        update = update.view(split_count, update.size(0) // split_count, update.size(1))
     elif update.ndim == 4:
         update = update.view(len(update), -1)
 
@@ -98,7 +98,7 @@ class SingleDeviceMuonWithAuxAdam(torch.optim.Optimizer):
                         beta=group["momentum"],
                         ns_steps=group["ns_steps"],
                         nesterov=group["nesterov"],
-                        split_qkv=getattr(parameter, "muon_split_qkv", False),
+                        split_count=getattr(parameter, "muon_split_count", 1),
                     )
                     parameter.mul_(1 - group["lr"] * group["weight_decay"])
                     parameter.add_(update, alpha=-group["lr"])

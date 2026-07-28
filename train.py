@@ -60,6 +60,7 @@ dropout = 0.0 # for pretraining 0 is good, for finetuning try 0.1+
 bias = False # do we use bias inside LayerNorm and Linear layers?
 qk_norm = False # parameter-free per-head RMSNorm on queries and keys
 qk_norm_eps = 1e-6
+mlp_type = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -166,7 +167,7 @@ if os.path.exists(meta_path):
 model_args = dict(
     n_layer=n_layer, n_head=n_head, n_embd=n_embd, block_size=block_size,
     bias=bias, vocab_size=None, dropout=dropout,
-    qk_norm=qk_norm, qk_norm_eps=qk_norm_eps,
+    qk_norm=qk_norm, qk_norm_eps=qk_norm_eps, mlp_type=mlp_type,
 ) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
@@ -190,6 +191,7 @@ elif init_from == 'resume':
     # Old checkpoints predate QK-Norm and must resume with their original behavior.
     model_args['qk_norm'] = checkpoint_model_args.get('qk_norm', False)
     model_args['qk_norm_eps'] = checkpoint_model_args.get('qk_norm_eps', 1e-6)
+    model_args['mlp_type'] = checkpoint_model_args.get('mlp_type', 'gelu')
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)
