@@ -1,11 +1,11 @@
 # Dense GPT-2 with corrected Muon fused updates, QK-Norm, 12 heads, and SwiGLU
 
-out_dir = 'out-muon-qknorm-h12-swiglu-untied-bs48-wsd-lr1.2e3'
+out_dir = 'out-muon-qknorm-h12-swiglu-tied-value-embed-skip-bs40-wsd-lr1.2e3'
 init_from = 'scratch'
 wandb_log = True
 wandb_entity = 'chenxinyang2006-peking-university'
 wandb_project = 'tokenspark-wyc-bs'
-wandb_run_name = 'gpt2-n12-h12-swiglu-untied-qknorm-bs48-wsd-lr1.2e3'
+wandb_run_name = 'gpt2-n12-h12-swiglu-tied-value-embed-skip-qknorm-bs40-wsd-lr1.2e3'
 
 # model
 n_layer = 12
@@ -17,11 +17,13 @@ qk_norm = True
 qk_norm_eps = 1e-6
 mlp_type = 'swiglu'
 zero_init_residual = True
-tie_word_embeddings = False
+tie_word_embeddings = True
+value_residual = True
+embedding_shortcut = True
 
-# 48 * 1024 * 5 = 245,760 tokens per optimizer step
-batch_size = 48
-gradient_accumulation_steps = 5
+# 40 * 1024 * 6 = 245,760 tokens per optimizer step
+batch_size = 40
+gradient_accumulation_steps = 6
 
 # 245,760 tokens/iter * 10,000 iters = 2.4576B training tokens
 max_iters = 10000

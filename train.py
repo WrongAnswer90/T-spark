@@ -63,6 +63,8 @@ qk_norm_eps = 1e-6
 mlp_type = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
 zero_init_residual = False # zero-init attention and MLP output projections
 tie_word_embeddings = True # share token embedding and LM head weights
+value_residual = False # mix each layer's V with the first layer's V
+embedding_shortcut = False # mix each block input with the initial embedding
 # adamw optimizer
 learning_rate = 6e-4 # max learning rate
 max_iters = 600000 # total number of training iterations
@@ -172,6 +174,8 @@ model_args = dict(
     qk_norm=qk_norm, qk_norm_eps=qk_norm_eps, mlp_type=mlp_type,
     zero_init_residual=zero_init_residual,
     tie_word_embeddings=tie_word_embeddings,
+    value_residual=value_residual,
+    embedding_shortcut=embedding_shortcut,
 ) # start with model_args from command line
 if init_from == 'scratch':
     # init a new model from scratch
@@ -198,6 +202,8 @@ elif init_from == 'resume':
     model_args['mlp_type'] = checkpoint_model_args.get('mlp_type', 'gelu')
     model_args['zero_init_residual'] = checkpoint_model_args.get('zero_init_residual', False)
     model_args['tie_word_embeddings'] = checkpoint_model_args.get('tie_word_embeddings', True)
+    model_args['value_residual'] = checkpoint_model_args.get('value_residual', False)
+    model_args['embedding_shortcut'] = checkpoint_model_args.get('embedding_shortcut', False)
     # create the model
     gptconf = GPTConfig(**model_args)
     model = GPT(gptconf)

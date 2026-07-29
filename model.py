@@ -43,6 +43,9 @@ class CausalSelfAttention(nn.Module):
         self.dropout = config.dropout
         self.qk_norm = config.qk_norm
         self.qk_norm_eps = config.qk_norm_eps
+        self.use_value_residual = config.value_residual
+        if self.use_value_residual:
+            self.value_residual_mix = nn.Parameter(torch.tensor(0.5))
         # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
         if not self.flash:
@@ -51,7 +54,7 @@ class CausalSelfAttention(nn.Module):
             self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
                                         .view(1, 1, config.block_size, config.block_size))
 
-    def forward(self, x, collect_head_stats=False):
+    def forward(self, x, value_residual=None, collect_head_stats=False):
         B, T, C = x.size() # batch size, sequence length, embedding dimensionality (n_embd)
 
         # calculate query, key, values for all heads in batch and move head forward to be the batch dim
@@ -59,6 +62,10 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2) # (B, nh, T, hs)
+        if self.use_value_residual:
+            if value_residual is None:
+                value_residual = v
+            v = torch.lerp(v, value_residual, self.value_residual_mix)
         if self.qk_norm:
             # Parameter-free per-head RMSNorm, matching modded-nanogpt.
             head_dim = q.size(-1)
@@ -90,8 +97,8 @@ class CausalSelfAttention(nn.Module):
         # output projection
         y = self.resid_dropout(self.c_proj(y))
         if collect_head_stats:
-            return y, head_stats
-        return y
+            return y, value_residual, head_stats
+        return y, value_residual
 
 class MLP(nn.Module):
 
@@ -130,17 +137,25 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
+        self.use_embedding_shortcut = config.embedding_shortcut
+        if self.use_embedding_shortcut:
+            self.embedding_mix = nn.Parameter(torch.tensor([1.0, 0.0]))
 
-    def forward(self, x, collect_head_stats=False):
+    def forward(self, x, x0=None, value_residual=None, collect_head_stats=False):
+        if self.use_embedding_shortcut:
+            assert x0 is not None
+            x = self.embedding_mix[0] * x + self.embedding_mix[1] * x0
         if collect_head_stats:
-            attn_out, head_stats = self.attn(self.ln_1(x), collect_head_stats=True)
+            attn_out, value_residual, head_stats = self.attn(
+                self.ln_1(x), value_residual, collect_head_stats=True
+            )
         else:
-            attn_out = self.attn(self.ln_1(x))
+            attn_out, value_residual = self.attn(self.ln_1(x), value_residual)
         x = x + attn_out
         x = x + self.mlp(self.ln_2(x))
         if collect_head_stats:
-            return x, head_stats
-        return x
+            return x, value_residual, head_stats
+        return x, value_residual
 
 @dataclass
 class GPTConfig:
@@ -156,6 +171,8 @@ class GPTConfig:
     mlp_type: str = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
     zero_init_residual: bool = False # zero-init attention and MLP output projections
     tie_word_embeddings: bool = True # share token embedding and LM head weights
+    value_residual: bool = False # mix each layer's V with the first layer's V
+    embedding_shortcut: bool = False # mix each block input with the initial embedding
 
 class GPT(nn.Module):
 
@@ -217,13 +234,17 @@ class GPT(nn.Module):
         tok_emb = self.transformer.wte(idx) # token embeddings of shape (b, t, n_embd)
         pos_emb = self.transformer.wpe(pos) # position embeddings of shape (t, n_embd)
         x = self.transformer.drop(tok_emb + pos_emb)
+        x0 = x
+        value_residual = None
         all_head_stats = []
         for block in self.transformer.h:
             if collect_head_stats:
-                x, head_stats = block(x, collect_head_stats=True)
+                x, value_residual, head_stats = block(
+                    x, x0, value_residual, collect_head_stats=True
+                )
                 all_head_stats.append(head_stats)
             else:
-                x = block(x)
+                x, value_residual = block(x, x0, value_residual)
         x = self.transformer.ln_f(x)
 
         if targets is not None:
