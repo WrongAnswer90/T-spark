@@ -1,11 +1,11 @@
 # Dense GPT-2 with corrected Muon fused updates, QK-Norm, 12 heads, and SwiGLU
 
-out_dir = 'out-muon-qknorm-h12-swiglu-bs48-wsd-lr1.2e3'
+out_dir = 'out-muon-qknorm-h12-swiglu-untied-bs48-wsd-lr1.2e3'
 init_from = 'scratch'
 wandb_log = True
 wandb_entity = 'chenxinyang2006-peking-university'
 wandb_project = 'tokenspark-wyc-bs'
-wandb_run_name = 'gpt2-n12-h12-swiglu-qknorm-bs48-wsd-lr1.2e3'
+wandb_run_name = 'gpt2-n12-h12-swiglu-untied-qknorm-bs48-wsd-lr1.2e3'
 
 # model
 n_layer = 12
@@ -17,6 +17,7 @@ qk_norm = True
 qk_norm_eps = 1e-6
 mlp_type = 'swiglu'
 zero_init_residual = True
+tie_word_embeddings = False
 
 # 48 * 1024 * 5 = 245,760 tokens per optimizer step
 batch_size = 48
@@ -26,7 +27,7 @@ gradient_accumulation_steps = 5
 max_iters = 10000
 lr_decay_iters = 10000
 lr_schedule = 'wsd'
-warmup_iters = 200
+warmup_iters = 0
 wsd_decay_iters = 3000
 
 # evaluation and checkpointing

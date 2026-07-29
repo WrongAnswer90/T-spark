@@ -155,6 +155,7 @@ class GPTConfig:
     qk_norm_eps: float = 1e-6
     mlp_type: str = 'gelu' # 'gelu' or equal-parameter-count 'swiglu'
     zero_init_residual: bool = False # zero-init attention and MLP output projections
+    tie_word_embeddings: bool = True # share token embedding and LM head weights
 
 class GPT(nn.Module):
 
@@ -172,11 +173,8 @@ class GPT(nn.Module):
             ln_f = LayerNorm(config.n_embd, bias=config.bias),
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        # with weight tying when using torch.compile() some warnings get generated:
-        # "UserWarning: functional_call was passed multiple values for tied weights.
-        # This behavior is deprecated and will be an error in future versions"
-        # not 100% sure what this is, so far seems to be harmless. TODO investigate
-        self.transformer.wte.weight = self.lm_head.weight # https://paperswithcode.com/method/weight-tying
+        if config.tie_word_embeddings:
+            self.transformer.wte.weight = self.lm_head.weight
 
         # init all weights
         self.apply(self._init_weights)
@@ -188,19 +186,17 @@ class GPT(nn.Module):
                 else:
                     torch.nn.init.normal_(p, mean=0.0, std=0.02/math.sqrt(2 * config.n_layer))
 
-        # report number of parameters
-        print("number of parameters: %.2fM" % (self.get_num_params()/1e6,))
+        # report both physical storage and the non-embedding count used for MFU
+        print("total parameters: %.2fM" % (self.get_num_params(non_embedding=False)/1e6,))
+        print("non-embedding parameters: %.2fM" % (self.get_num_params()/1e6,))
 
     def get_num_params(self, non_embedding=True):
-        """
-        Return the number of parameters in the model.
-        For non-embedding count (default), the position embeddings get subtracted.
-        The token embeddings would too, except due to the parameter sharing these
-        params are actually used as weights in the final layer, so we include them.
-        """
+        """Return the physical or non-embedding parameter count."""
         n_params = sum(p.numel() for p in self.parameters())
         if non_embedding:
             n_params -= self.transformer.wpe.weight.numel()
+            if self.transformer.wte.weight is not self.lm_head.weight:
+                n_params -= self.transformer.wte.weight.numel()
         return n_params
 
     def _init_weights(self, module):
@@ -352,8 +348,8 @@ class GPT(nn.Module):
         adam_lr_embed = learning_rate if adam_lr_embed is None else adam_lr_embed
         adam_lr_scalar = learning_rate if adam_lr_scalar is None else adam_lr_scalar
 
-        # wte and lm_head share one Parameter. Assign by identity so that the
-        # shared tensor appears exactly once, in the auxiliary AdamW head group.
+        # Assign output head and input embeddings by identity so tied and untied
+        # configurations both place every parameter in exactly one AdamW group.
         wte = self.transformer['wte']
         wpe = self.transformer['wpe']
         assert isinstance(wte, nn.Embedding)
@@ -407,9 +403,9 @@ class GPT(nn.Module):
               f"{sum(p.numel() for p in hidden_matrix_params):,} parameters, "
               f"lr={muon_lr}, split QKV={qkv_count}, "
               f"split SwiGLU={swiglu_count}")
-        print(f"Head/shared params: {len(head_params)} tensors, "
+        print(f"Output head params: {len(head_params)} tensors, "
               f"{sum(p.numel() for p in head_params):,} parameters, lr={adam_lr_head}")
-        print(f"Position embed params: {len(embed_params)} tensors, "
+        print(f"Input/position embed params: {len(embed_params)} tensors, "
               f"{sum(p.numel() for p in embed_params):,} parameters, lr={adam_lr_embed}")
         print(f"Scalar params: {len(scalar_params)} tensors, "
               f"{sum(p.numel() for p in scalar_params):,} parameters, lr={adam_lr_scalar}")
